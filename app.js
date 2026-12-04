@@ -3,6 +3,36 @@ const DB_VERSION = 2;
 const STORES = ["customers", "suppliers", "products", "invoices", "purchases", "expenses", "inventoryMoves"];
 const CURRENCY = "USD";
 
+const GITHUB_SYNC_KEY = "ledgerlite-github-sync";
+const DEFAULT_GITHUB_SYNC = {
+  enabled: false,
+  autoSync: true,
+  notifyOnAutoBackup: true,
+  repo: "",
+  branch: "main",
+  filePath: "ledgerlite-backup.json",
+  token: "",
+  isPublicRepo: false,
+  lastSyncedAt: null,
+  lastSyncedHash: null,
+  lastCommitSha: null,
+  lastRemoteSha: null,
+  lastError: null,
+  remoteConflict: null,
+  pendingSync: false
+};
+
+const syncRuntime = {
+  inFlight: false,
+  otherTabInFlight: false,
+  debounceTimer: null,
+  suppressAutoSync: false,
+  lastRemoteCheckAt: 0,
+  promptedConflictSha: null,
+  tabChannel: null,
+  isOnline: typeof navigator !== "undefined" ? navigator.onLine !== false : true
+};
+
 const navItems = [
   ["dashboard", "◧", "Dashboard"],
   ["customers", "◎", "Customers"],
@@ -61,11 +91,15 @@ function esc(value) {
   })[char]);
 }
 
-function showToast(message) {
+function showToast(message, duration = 2600, tone = "default") {
   toast.textContent = message;
+  toast.classList.remove("toast-success", "toast-warning", "toast-error");
+  if (tone === "success") toast.classList.add("toast-success");
+  else if (tone === "warning") toast.classList.add("toast-warning");
+  else if (tone === "error") toast.classList.add("toast-error");
   toast.classList.add("show");
   clearTimeout(showToast.timer);
-  showToast.timer = setTimeout(() => toast.classList.remove("show"), 2600);
+  showToast.timer = setTimeout(() => toast.classList.remove("show"), duration);
 }
 
 function openDb() {
@@ -120,8 +154,12 @@ function clearStore(store) {
   });
 }
 
-async function loadData() {
+async function loadData(options = {}) {
   for (const store of STORES) state.data[store] = await getAll(store);
+  if (options.sync && !syncRuntime.suppressAutoSync) {
+    broadcastTabSync("data_changed");
+    onBackupDataMutated();
+  }
 }
 
 function setPage(viewName) {
@@ -142,6 +180,7 @@ function renderShell() {
   });
   $("#menuBtn").addEventListener("click", () => document.body.classList.add("nav-open"));
   $("#drawerBackdrop").addEventListener("click", () => document.body.classList.remove("nav-open"));
+  initSyncListeners();
 }
 
 function render() {
@@ -443,7 +482,7 @@ function renderCustomers() {
   view.querySelectorAll("[data-delete-customer]").forEach(button => button.addEventListener("click", async () => {
     if (!confirm("Delete this customer? Existing invoices will keep their customer name as walk-in if needed.")) return;
     await remove("customers", button.dataset.deleteCustomer);
-    await loadData();
+    await loadData({ sync: true });
     render();
     showToast("Customer deleted");
   }));
@@ -475,7 +514,7 @@ function renderSuppliers() {
   view.querySelectorAll("[data-delete-supplier]").forEach(button => button.addEventListener("click", async () => {
     if (!confirm("Delete this supplier? Existing purchases will show as unknown supplier.")) return;
     await remove("suppliers", button.dataset.deleteSupplier);
-    await loadData();
+    await loadData({ sync: true });
     render();
     showToast("Supplier deleted");
   }));
@@ -516,7 +555,7 @@ function renderProducts() {
   view.querySelectorAll("[data-delete-product]").forEach(button => button.addEventListener("click", async () => {
     if (!confirm("Delete this product/service? Existing invoices will keep their line item details.")) return;
     await remove("products", button.dataset.deleteProduct);
-    await loadData();
+    await loadData({ sync: true });
     render();
     showToast("Product/service deleted");
   }));
@@ -560,7 +599,7 @@ function renderInvoices() {
     if (!invoice || !confirm("Delete this invoice and restore stock quantities?")) return;
     await applyInvoiceStock(invoice, 1);
     await remove("invoices", invoice.id);
-    await loadData();
+    await loadData({ sync: true });
     render();
     showToast("Invoice deleted and stock restored");
   }));
@@ -604,7 +643,7 @@ function renderPurchases() {
     purchase.receivedAt = new Date().toISOString();
     await put("purchases", purchase);
     await applyPurchaseStock(purchase, 1);
-    await loadData();
+    await loadData({ sync: true });
     render();
     showToast("Purchase received and inventory updated");
   }));
@@ -613,7 +652,7 @@ function renderPurchases() {
     if (!purchase || !confirm("Delete this purchase? Received orders will remove their stock quantities.")) return;
     if (purchaseReceiveStatus(purchase) === "Received") await applyPurchaseStock(purchase, -1);
     await remove("purchases", purchase.id);
-    await loadData();
+    await loadData({ sync: true });
     render();
     showToast("Purchase deleted and stock adjusted");
   }));
@@ -661,7 +700,7 @@ function renderExpenses() {
   view.querySelectorAll("[data-delete-expense]").forEach(button => button.addEventListener("click", async () => {
     if (!confirm("Delete this expense?")) return;
     await remove("expenses", button.dataset.deleteExpense);
-    await loadData();
+    await loadData({ sync: true });
     render();
     showToast("Expense deleted");
   }));
@@ -777,7 +816,62 @@ function renderReports() {
 }
 
 function renderSettings() {
+  const ghCfg = loadGitHubSyncConfig();
   view.innerHTML = `
+    <section class="card" id="githubBackupCard" style="margin-bottom:16px">
+      <div class="summary-row" style="align-items:center; margin-bottom:12px;">
+        <h2 style="margin:0;">GitHub Private Repo Auto-Backup</h2>
+        <span id="ghHeaderBadge"></span>
+      </div>
+      <div id="ghSyncStatusArea"></div>
+      <div class="form-grid">
+        <div class="field">
+          <label for="ghRepoInput">Private Repository (owner/repo or URL)</label>
+          <input id="ghRepoInput" type="text" autocomplete="off" spellcheck="false" value="${esc(ghCfg.repo)}" placeholder="e.g. dabare/ledgerlite-backups">
+        </div>
+        <div class="field">
+          <label for="ghBranchInput">Branch</label>
+          <input id="ghBranchInput" type="text" autocomplete="off" spellcheck="false" value="${esc(ghCfg.branch || "main")}" placeholder="main">
+        </div>
+        <div class="field">
+          <label for="ghFilePathInput">Backup File Path</label>
+          <input id="ghFilePathInput" type="text" autocomplete="off" spellcheck="false" value="${esc(ghCfg.filePath || "ledgerlite-backup.json")}" placeholder="ledgerlite-backup.json">
+        </div>
+        <div class="field">
+          <label for="ghTokenInput">GitHub Personal Access Token (this device only)</label>
+          <div class="gh-token-wrap">
+            <input id="ghTokenInput" type="password" autocomplete="off" spellcheck="false" value="${esc(ghCfg.token)}" placeholder="github_pat_...">
+            <button class="secondary" type="button" id="ghToggleTokenBtn" aria-label="Show or hide token">Show</button>
+          </div>
+        </div>
+      </div>
+      <div class="gh-toggle-list">
+        <label class="gh-toggle-item">
+          <input type="checkbox" id="ghAutoSyncCheck" ${ghCfg.autoSync !== false ? "checked" : ""}>
+          <span><strong>Auto-backup on changes</strong> — automatically sync to GitHub a few seconds after edits (and when back online).</span>
+        </label>
+        <label class="gh-toggle-item">
+          <input type="checkbox" id="ghNotifyAutoCheck" ${ghCfg.notifyOnAutoBackup !== false ? "checked" : ""}>
+          <span><strong>Notify on backup</strong> — show a toast confirmation whenever a backup completes or fails.</span>
+        </label>
+      </div>
+      <div class="toolbar-actions" style="flex-wrap:wrap; gap:8px; margin-top:14px;">
+        <button class="primary" type="button" id="ghSaveConnectBtn">Save &amp; Test Connection</button>
+        <button class="secondary" type="button" id="ghBackupNowBtn" ${!isGitHubConfigured(ghCfg) ? "disabled" : ""}>Backup Now</button>
+        <button class="secondary" type="button" id="ghRestoreBtn" ${!isGitHubConfigured(ghCfg) ? "disabled" : ""}>Restore from GitHub</button>
+        ${isGitHubConfigured(ghCfg) ? `<button class="danger" type="button" id="ghDisconnectBtn">Disconnect</button>` : ""}
+      </div>
+      <details class="gh-setup-details">
+        <summary>How to set up a private GitHub backup repo (30 seconds)</summary>
+        <ol>
+          <li>Create a new <strong>Private</strong> repo on GitHub (e.g. <code>ledgerlite-backups</code>) and check <strong>Add a README file</strong>.</li>
+          <li>Open GitHub <strong>Settings → Developer settings → Personal access tokens → Fine-grained tokens</strong>.</li>
+          <li>Under <strong>Repository access</strong>, select <strong>Only select repositories</strong> → choose <code>ledgerlite-backups</code>.</li>
+          <li>Under <strong>Permissions → Repository permissions</strong>, set <strong>Contents</strong> to <strong>Read and write</strong>, generate the token, and paste it above.</li>
+        </ol>
+      </details>
+    </section>
+
     <div class="grid cols-2">
       <section class="card">
         <h2>Backup and restore</h2>
@@ -803,6 +897,7 @@ function renderSettings() {
       ${table(["Data type", "Records"], STORES.map(store => [esc(store), String(state.data[store].length)]))}
     </section>
   `;
+  bindGitHubSettingsControls();
   $("#settingsBackupBtn").addEventListener("click", exportJson);
   $("#settingsRestoreInput").addEventListener("change", importJson);
   $("#settingsInstallBtn")?.addEventListener("click", installApp);
@@ -874,7 +969,7 @@ function openModal(title, body, onSubmit) {
     try {
       await onSubmit(new FormData(event.currentTarget));
       closeModal();
-      await loadData();
+      await loadData({ sync: true });
       render();
     } catch (error) {
       showToast(error.message || "Please check the form and try again.");
@@ -1460,46 +1555,1241 @@ function openStockModal() {
   });
 }
 
-async function exportJson() {
-  await loadData();
-  const backup = {
+function buildBackupPayload() {
+  return {
     app: "LedgerLite Business",
     version: 1,
     exportedAt: new Date().toISOString(),
     data: state.data
   };
+}
+
+function isValidLedgerLiteBackup(backup) {
+  return Boolean(
+    backup &&
+    backup.data &&
+    ["customers", "products", "invoices", "expenses", "inventoryMoves"].every(store => Array.isArray(backup.data[store]))
+  );
+}
+
+async function applyRestoredBackupData(backup, { fromGitHub = false, sha = null } = {}) {
+  syncRuntime.suppressAutoSync = true;
+  try {
+    for (const store of STORES) await clearStore(store);
+    for (const store of STORES) {
+      for (const record of backup.data[store] || []) await put(store, record);
+    }
+    await loadData();
+  } finally {
+    syncRuntime.suppressAutoSync = false;
+  }
+
+  const cfg = loadGitHubSyncConfig();
+  if (fromGitHub && isGitHubConfigured(cfg)) {
+    saveGitHubSyncConfig({
+      ...cfg,
+      lastSyncedAt: backup.exportedAt || new Date().toISOString(),
+      lastSyncedHash: computeBackupHash(),
+      lastRemoteSha: sha || cfg.lastRemoteSha,
+      lastError: null,
+      remoteConflict: null,
+      pendingSync: false
+    });
+  } else if (isGitHubConfigured(cfg)) {
+    onBackupDataMutated();
+  }
+
+  broadcastTabSync("restored");
+  render();
+  updateSyncStatusUI();
+}
+
+async function exportJson() {
+  await loadData();
+  const backup = buildBackupPayload();
   const blob = new Blob([JSON.stringify(backup, null, 2)], { type: "application/json" });
   const link = document.createElement("a");
   link.href = URL.createObjectURL(blob);
   link.download = `ledgerlite-backup-${today()}.json`;
   link.click();
   URL.revokeObjectURL(link.href);
-  showToast("JSON backup exported");
+  showToast("JSON backup exported", 2600, "success");
 }
 
 async function importJson(event) {
   const file = event.target.files?.[0];
   event.target.value = "";
   if (!file) return;
-  const text = await file.text();
-  const backup = JSON.parse(text);
-  if (!backup.data || !["customers", "products", "invoices", "expenses", "inventoryMoves"].every(store => Array.isArray(backup.data[store]))) {
-    alert("This JSON file is not a valid LedgerLite backup.");
+  try {
+    const text = await file.text();
+    const backup = JSON.parse(text);
+    if (!isValidLedgerLiteBackup(backup)) {
+      alert("This JSON file is not a valid LedgerLite backup.");
+      return;
+    }
+    if (!confirm("Import this backup? It will replace all current app data in this browser.")) return;
+    await applyRestoredBackupData(backup, { fromGitHub: false });
+    showToast("JSON backup imported", 2600, "success");
+  } catch (err) {
+    alert("Error importing backup: " + (err?.message || "Invalid JSON"));
+  }
+}
+
+// ============================================================================
+// GITHUB PRIVATE REPO AUTO-BACKUP, CONFLICT PROTECTION & MULTI-TAB SYNC
+// ============================================================================
+
+function loadGitHubSyncConfig() {
+  try {
+    const raw = localStorage.getItem(GITHUB_SYNC_KEY);
+    if (!raw) return { ...DEFAULT_GITHUB_SYNC };
+    return { ...DEFAULT_GITHUB_SYNC, ...JSON.parse(raw) };
+  } catch (e) {
+    return { ...DEFAULT_GITHUB_SYNC };
+  }
+}
+
+function saveGitHubSyncConfig(cfg) {
+  try {
+    localStorage.setItem(GITHUB_SYNC_KEY, JSON.stringify(cfg));
+  } catch (e) {
+    console.warn("Could not save GitHub sync config:", e);
+  }
+}
+
+function isGitHubConfigured(cfg = loadGitHubSyncConfig()) {
+  return Boolean(cfg && cfg.enabled && cfg.repo && cfg.token && cfg.filePath);
+}
+
+function normalizeGitHubRepo(input) {
+  let val = String(input || "").trim();
+  val = val.replace(/^https?:\/\/(www\.)?github\.com\//i, "");
+  val = val.replace(/\.git$/i, "").replace(/^\/+|\/+$/g, "");
+  const parts = val.split("/").filter(Boolean);
+  if (parts.length < 2) return "";
+  const candidate = `${parts[0]}/${parts[1]}`;
+  return /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(candidate) ? candidate : "";
+}
+
+function normalizeBackupFilePath(input) {
+  const cleaned = String(input || "").trim().replace(/^\/+/, "");
+  return cleaned || "ledgerlite-backup.json";
+}
+
+function encodeGitHubPath(filePath) {
+  return String(filePath || "ledgerlite-backup.json")
+    .split("/")
+    .filter(Boolean)
+    .map(seg => encodeURIComponent(seg))
+    .join("/");
+}
+
+function utf8ToBase64(str) {
+  const bytes = new TextEncoder().encode(str);
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  }
+  return btoa(bin);
+}
+
+function base64ToUtf8(b64) {
+  const bin = atob(String(b64 || "").replace(/\s+/g, ""));
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) {
+    bytes[i] = bin.charCodeAt(i);
+  }
+  return new TextDecoder().decode(bytes);
+}
+
+function computeBackupHash() {
+  const ordered = {};
+  for (const store of STORES) ordered[store] = state.data[store] || [];
+  const str = JSON.stringify(ordered);
+  let h1 = 0x811c9dc5;
+  let h2 = 0x811c9dc5;
+  for (let i = 0; i < str.length; i++) {
+    const c = str.charCodeAt(i);
+    h1 ^= c;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= (c + i) & 0xffff;
+    h2 = Math.imul(h2, 0x01000193);
+  }
+  return `${(h1 >>> 0).toString(16).padStart(8, "0")}${(h2 >>> 0).toString(16).padStart(8, "0")}`;
+}
+
+function formatSyncTimestamp(isoStr) {
+  if (!isoStr) return "Never";
+  const d = new Date(isoStr);
+  if (isNaN(d.getTime())) return "Unknown";
+  const diffSec = Math.floor((Date.now() - d.getTime()) / 1000);
+  let rel = "";
+  if (diffSec < 45) rel = "just now";
+  else if (diffSec < 3600) rel = `${Math.floor(diffSec / 60)}m ago`;
+  else if (diffSec < 86400) rel = `${Math.floor(diffSec / 3600)}h ago`;
+  else rel = `${Math.floor(diffSec / 86400)}d ago`;
+  return `${rel} (${d.toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })})`;
+}
+
+function githubHeaders(token) {
+  return {
+    Authorization: `Bearer ${token}`,
+    Accept: "application/vnd.github+json",
+    "X-GitHub-Api-Version": "2022-11-28"
+  };
+}
+
+function mapGitHubError(status, apiMessage = "", err = null) {
+  const at = new Date().toISOString();
+  if (!syncRuntime.isOnline || (err && err.name === "TypeError")) {
+    return {
+      code: "network",
+      message: "Cannot reach GitHub (offline or network unavailable).",
+      hint: "Your changes are saved safely in this browser and will auto-backup as soon as you're back online.",
+      at
+    };
+  }
+  if (status === 401) {
+    return {
+      code: 401,
+      message: "GitHub token is invalid or expired.",
+      hint: "Generate a new Fine-grained Personal Access Token on GitHub with Contents: Read and write, then paste it below.",
+      at
+    };
+  }
+  if (status === 403) {
+    const rateLimited = /rate limit/i.test(apiMessage);
+    return {
+      code: 403,
+      message: rateLimited ? "GitHub API rate limit reached." : "Permission denied by GitHub.",
+      hint: rateLimited
+        ? "Wait a few minutes and click 'Backup Now'."
+        : "Verify your token has 'Contents: Read and write' permission for this specific repository.",
+      at
+    };
+  }
+  if (status === 404) {
+    return {
+      code: 404,
+      message: "Repository or branch not found (or token lacks access).",
+      hint: "Check the owner/repo name and branch, make sure the repo is initialized with a README, and confirm your token includes this repository.",
+      at
+    };
+  }
+  if (status === 409) {
+    return {
+      code: 409,
+      message: "Backup conflict: the file on GitHub was modified by another device.",
+      hint: "Click 'Backup Now' to push your local version, or 'Restore from GitHub' to pull the newer remote backup.",
+      at
+    };
+  }
+  if (status === 422) {
+    return {
+      code: 422,
+      message: `GitHub rejected the upload (${apiMessage || "invalid branch or path"}).`,
+      hint: "Verify the branch name (e.g. main) and file path (e.g. ledgerlite-backup.json).",
+      at
+    };
+  }
+  return {
+    code: status || "unknown",
+    message: apiMessage ? `GitHub error (${status}): ${apiMessage}` : `Unexpected GitHub error (${status || "unknown"}).`,
+    hint: "Click 'Backup Now' to retry, or verify your repository and token settings.",
+    at
+  };
+}
+
+function getGitHubSyncStatus() {
+  const cfg = loadGitHubSyncConfig();
+  if (!isGitHubConfigured(cfg)) {
+    return {
+      state: "unconfigured",
+      label: "Not Connected",
+      shortLabel: "Not Linked",
+      tone: "neutral",
+      detail: "Data is stored only in this browser. Connect a private GitHub repo for automatic cloud backups.",
+      hint: null,
+      cfg
+    };
+  }
+
+  if (syncRuntime.inFlight || syncRuntime.otherTabInFlight) {
+    return {
+      state: "syncing",
+      label: "Syncing…",
+      shortLabel: "Syncing…",
+      tone: "info",
+      detail: `Uploading backup to ${cfg.repo}…`,
+      hint: null,
+      cfg
+    };
+  }
+
+  if (cfg.remoteConflict) {
+    return {
+      state: "conflict",
+      label: "Newer Backup on GitHub",
+      shortLabel: "Remote Newer",
+      tone: "warning",
+      detail: "Another device pushed a newer backup to GitHub. Auto-backup is paused to prevent accidental overwrite.",
+      hint: "Choose whether to restore the newer GitHub backup to this device or overwrite GitHub with your local data.",
+      conflict: cfg.remoteConflict,
+      cfg
+    };
+  }
+
+  if (cfg.lastError) {
+    return {
+      state: "error",
+      label: "Backup Issue",
+      shortLabel: "Sync Issue",
+      tone: "danger",
+      detail: cfg.lastError.message,
+      hint: cfg.lastError.hint,
+      errorAt: cfg.lastError.at,
+      cfg
+    };
+  }
+
+  const currentHash = computeBackupHash();
+  const isDirty = !cfg.lastSyncedHash || currentHash !== cfg.lastSyncedHash || cfg.pendingSync;
+
+  if (isDirty) {
+    if (!syncRuntime.isOnline) {
+      return {
+        state: "offline_pending",
+        label: "Out of Sync (Offline)",
+        shortLabel: "Out of Sync",
+        tone: "warning",
+        detail: "You are offline. Changes are saved locally and will auto-backup once reconnected.",
+        hint: null,
+        cfg
+      };
+    }
+    return {
+      state: "out_of_sync",
+      label: "Out of Sync",
+      shortLabel: "Out of Sync",
+      tone: "warning",
+      detail: cfg.autoSync
+        ? "Local changes detected — queued for automatic backup to GitHub."
+        : "Local changes have not been backed up yet. Click 'Backup Now' to upload.",
+      hint: null,
+      cfg
+    };
+  }
+
+  return {
+    state: "synced",
+    label: "Synced",
+    shortLabel: "Synced",
+    tone: "success",
+    detail: `Backed up to ${cfg.repo} (${cfg.filePath})`,
+    hint: null,
+    cfg
+  };
+}
+
+function renderGitHubStatusHtml(status) {
+  const { cfg } = status;
+  const lastSyncedText = cfg.lastSyncedAt ? formatSyncTimestamp(cfg.lastSyncedAt) : "Never";
+  const publicWarningHtml = cfg.isPublicRepo
+    ? `<div class="gh-issue-box">
+         <strong>Security Warning: This repository is PUBLIC</strong>
+         Anyone on the internet can read your customers, invoices, suppliers, and inventory. Switch this repository to <b>Private</b> on GitHub immediately.
+       </div>`
+    : "";
+
+  const conflictBoxHtml = status.state === "conflict"
+    ? `<div class="gh-conflict-box">
+         <strong>Newer Backup Found on GitHub${status.conflict?.detectedAt ? ` (${formatSyncTimestamp(status.conflict.detectedAt)})` : ""}</strong>
+         <div>${esc(status.detail)}</div>
+         <div class="gh-conflict-actions">
+           <button class="primary" type="button" id="ghBannerResolveRestoreBtn">Review &amp; Restore Newer Backup</button>
+           <button class="secondary" type="button" id="ghBannerForcePushBtn">Keep Local &amp; Overwrite GitHub</button>
+         </div>
+       </div>`
+    : "";
+
+  const issueBoxHtml = status.state === "error"
+    ? `<div class="gh-issue-box">
+         <strong>Sync Issue Detected${status.errorAt ? ` (${formatSyncTimestamp(status.errorAt)})` : ""}</strong>
+         <div>${esc(status.detail)}</div>
+         ${status.hint ? `<div style="margin-top: 4px;"><b>How to fix:</b> ${esc(status.hint)}</div>` : ""}
+       </div>`
+    : "";
+
+  return `
+    ${publicWarningHtml}
+    ${conflictBoxHtml}
+    ${issueBoxHtml}
+    <div class="gh-sync-banner is-${status.tone}">
+      <div class="gh-sync-banner-main">
+        <div class="gh-sync-banner-title">
+          <span class="status-dot is-${status.tone}"></span>
+          <span>${esc(status.label)}</span>
+        </div>
+        <div class="gh-sync-banner-detail">${esc(status.detail)}</div>
+        ${isGitHubConfigured(cfg)
+          ? `<div class="gh-sync-meta">Last backup: ${esc(lastSyncedText)}${cfg.autoSync ? " • Auto-backup ON" : " • Auto-backup OFF"}</div>`
+          : ""}
+      </div>
+      <span class="gh-sync-badge is-${status.tone}">${esc(status.shortLabel)}</span>
+    </div>
+  `;
+}
+
+function updateSyncStatusUI() {
+  const status = getGitHubSyncStatus();
+  const busy = syncRuntime.inFlight || syncRuntime.otherTabInFlight;
+
+  const pill = $("#githubSyncPill");
+  if (pill) {
+    pill.className = `sync-pill is-${status.tone}`;
+    const pillText = pill.querySelector(".sync-pill-text");
+    if (pillText) pillText.textContent = status.shortLabel;
+    pill.title = `${status.label}: ${status.detail} (Click to open Backup Settings)`;
+  }
+
+  const manualSyncBtn = $("#manualSyncBtn");
+  if (manualSyncBtn) {
+    const configured = isGitHubConfigured(status.cfg);
+    manualSyncBtn.disabled = busy;
+    manualSyncBtn.classList.toggle("is-spinning", busy);
+    manualSyncBtn.classList.toggle("is-unlinked", !configured);
+    manualSyncBtn.title = !configured
+      ? "Connect GitHub backup in Settings"
+      : (busy ? "Syncing backup with GitHub…" : "Sync backup with GitHub now");
+  }
+
+  const dot = $("#sidebarSyncDot");
+  const titleEl = $("#sidebarSyncTitle");
+  const subEl = $("#sidebarSyncSub");
+  if (dot) {
+    dot.className = `status-dot is-${status.tone === "neutral" ? "success" : status.tone}`;
+  }
+  if (titleEl) {
+    titleEl.textContent = status.state === "unconfigured" ? "Local only" : `Cloud: ${status.shortLabel}`;
+  }
+  if (subEl) {
+    if (status.state === "unconfigured") subEl.textContent = "Data stays in this browser";
+    else if (status.state === "synced") subEl.textContent = `Backed up ${formatSyncTimestamp(status.cfg.lastSyncedAt).split(" (")[0]}`;
+    else if (status.state === "syncing") subEl.textContent = "Backing up to GitHub…";
+    else if (status.state === "conflict") subEl.textContent = "Newer backup on GitHub";
+    else if (status.state === "error") subEl.textContent = "Backup issue — check Settings";
+    else subEl.textContent = "Local saved • Not yet synced";
+  }
+
+  const statusArea = $("#ghSyncStatusArea");
+  if (statusArea) statusArea.innerHTML = renderGitHubStatusHtml(status);
+
+  const headerBadge = $("#ghHeaderBadge");
+  if (headerBadge) {
+    headerBadge.innerHTML = `<span class="gh-sync-badge is-${status.tone}">${esc(status.shortLabel)}</span>`;
+  }
+
+  const backupBtn = $("#ghBackupNowBtn");
+  if (backupBtn && isGitHubConfigured(status.cfg)) {
+    backupBtn.disabled = busy;
+    backupBtn.textContent = busy ? "Backing Up…" : "Backup Now";
+  }
+}
+
+function broadcastTabSync(type, extra = {}) {
+  try {
+    if (syncRuntime.tabChannel) {
+      syncRuntime.tabChannel.postMessage({ type, ...extra });
+    }
+  } catch (e) {}
+}
+
+function onBackupDataMutated() {
+  const cfg = loadGitHubSyncConfig();
+  if (!isGitHubConfigured(cfg)) {
+    updateSyncStatusUI();
     return;
   }
-  if (!confirm("Import this backup? It will replace all current app data in this browser.")) return;
-  for (const store of STORES) await clearStore(store);
-  for (const store of STORES) {
-    for (const record of backup.data[store] || []) await put(store, record);
+
+  const isDirty = computeBackupHash() !== cfg.lastSyncedHash;
+  if (isDirty && !cfg.pendingSync) {
+    saveGitHubSyncConfig({ ...cfg, pendingSync: true });
   }
-  await loadData();
-  render();
-  showToast("JSON backup imported");
+  updateSyncStatusUI();
+
+  if (cfg.autoSync) {
+    scheduleAutoGitHubBackup();
+  }
+}
+
+function scheduleAutoGitHubBackup(delayMs = 4000) {
+  clearTimeout(syncRuntime.debounceTimer);
+  syncRuntime.debounceTimer = setTimeout(() => {
+    const cfg = loadGitHubSyncConfig();
+    if (!isGitHubConfigured(cfg) || !cfg.autoSync || !syncRuntime.isOnline || cfg.remoteConflict) return;
+    if (computeBackupHash() === cfg.lastSyncedHash && !cfg.pendingSync) return;
+    pushBackupToGitHub({ reason: "auto", showNotify: Boolean(cfg.notifyOnAutoBackup) });
+  }, delayMs);
+}
+
+async function checkRemoteBackupVersion({ openModalOnConflict = true } = {}) {
+  const cfg = loadGitHubSyncConfig();
+  if (!isGitHubConfigured(cfg) || !syncRuntime.isOnline || syncRuntime.inFlight || syncRuntime.otherTabInFlight) {
+    return { checked: false, hasConflict: Boolean(cfg.remoteConflict) };
+  }
+
+  syncRuntime.lastRemoteCheckAt = Date.now();
+  try {
+    const pathEncoded = encodeGitHubPath(cfg.filePath);
+    const branch = encodeURIComponent(cfg.branch || "main");
+    const res = await fetch(`https://api.github.com/repos/${cfg.repo}/contents/${pathEncoded}?ref=${branch}`, {
+      headers: githubHeaders(cfg.token),
+      cache: "no-store"
+    });
+
+    if (res.status === 404) {
+      if (cfg.remoteConflict) {
+        saveGitHubSyncConfig({ ...cfg, remoteConflict: null });
+        updateSyncStatusUI();
+      }
+      return { checked: true, exists: false, hasConflict: false };
+    }
+
+    if (!res.ok) return { checked: false, hasConflict: Boolean(cfg.remoteConflict) };
+
+    const meta = await res.json();
+    const remoteSha = meta && meta.sha ? meta.sha : null;
+    const latestCfg = loadGitHubSyncConfig();
+
+    if (remoteSha && latestCfg.lastRemoteSha && remoteSha !== latestCfg.lastRemoteSha) {
+      const conflict = { remoteSha, detectedAt: new Date().toISOString() };
+      saveGitHubSyncConfig({ ...latestCfg, remoteConflict: conflict, lastError: null });
+      updateSyncStatusUI();
+      if (openModalOnConflict && syncRuntime.promptedConflictSha !== remoteSha) {
+        showToast("Newer backup found on GitHub from another device.", 4500, "warning");
+        openGitHubConflictModal(remoteSha);
+      }
+      return { checked: true, exists: true, hasConflict: true, remoteSha };
+    }
+
+    if (latestCfg.remoteConflict && (!remoteSha || remoteSha === latestCfg.lastRemoteSha)) {
+      saveGitHubSyncConfig({ ...latestCfg, remoteConflict: null });
+      updateSyncStatusUI();
+    }
+    return { checked: true, exists: true, hasConflict: false, remoteSha };
+  } catch (e) {
+    return { checked: false, hasConflict: Boolean(cfg.remoteConflict) };
+  }
+}
+
+async function verifyGitHubConnection(cfg) {
+  try {
+    const repoRes = await fetch(`https://api.github.com/repos/${cfg.repo}`, {
+      headers: githubHeaders(cfg.token),
+      cache: "no-store"
+    });
+    if (!repoRes.ok) {
+      const errJson = await repoRes.json().catch(() => ({}));
+      const mapped = mapGitHubError(repoRes.status, errJson.message);
+      saveGitHubSyncConfig({ ...cfg, lastError: mapped });
+      updateSyncStatusUI();
+      showToast("GitHub connection failed: " + mapped.message, 5000, "error");
+      return { ok: false, error: mapped };
+    }
+
+    const repoData = await repoRes.json();
+    const isPublicRepo = repoData && repoData.private === false;
+    const updatedCfg = { ...cfg, isPublicRepo, lastError: null };
+    saveGitHubSyncConfig(updatedCfg);
+
+    const branch = encodeURIComponent(cfg.branch || "main");
+    const branchRes = await fetch(`https://api.github.com/repos/${cfg.repo}/branches/${branch}`, {
+      headers: githubHeaders(cfg.token),
+      cache: "no-store"
+    });
+    if (!branchRes.ok) {
+      const errJson = await branchRes.json().catch(() => ({}));
+      const mapped = mapGitHubError(branchRes.status, errJson.message || `Branch '${cfg.branch}' not found`);
+      if (branchRes.status === 404) {
+        mapped.message = `Branch "${cfg.branch}" was not found in ${cfg.repo}.`;
+        mapped.hint = "Initialize the repo with a README on GitHub or check the branch name (usually main).";
+      }
+      saveGitHubSyncConfig({ ...updatedCfg, lastError: mapped });
+      updateSyncStatusUI();
+      showToast("GitHub branch check failed: " + mapped.message, 5000, "error");
+      return { ok: false, error: mapped };
+    }
+
+    const remote = await fetchRemoteBackupFile(updatedCfg);
+    if (!remote.ok) {
+      saveGitHubSyncConfig({ ...updatedCfg, lastError: remote.error });
+      updateSyncStatusUI();
+      showToast("GitHub check failed: " + remote.error.message, 5000, "error");
+      return { ok: false, error: remote.error };
+    }
+
+    return {
+      ok: true,
+      isPublicRepo,
+      remoteExists: remote.exists,
+      remoteSha: remote.sha,
+      remoteData: remote.data
+    };
+  } catch (err) {
+    const mapped = mapGitHubError(0, err?.message || "", err);
+    saveGitHubSyncConfig({ ...cfg, lastError: mapped });
+    updateSyncStatusUI();
+    showToast("GitHub connection failed: " + mapped.message, 5000, "error");
+    return { ok: false, error: mapped };
+  }
+}
+
+async function fetchRemoteBackupFile(cfg) {
+  const pathEncoded = encodeGitHubPath(cfg.filePath);
+  const branch = encodeURIComponent(cfg.branch || "main");
+  const url = `https://api.github.com/repos/${cfg.repo}/contents/${pathEncoded}?ref=${branch}`;
+
+  try {
+    const res = await fetch(url, {
+      headers: githubHeaders(cfg.token),
+      cache: "no-store"
+    });
+
+    if (res.status === 404) {
+      return { ok: true, exists: false, sha: null, data: null };
+    }
+
+    if (!res.ok) {
+      const errJson = await res.json().catch(() => ({}));
+      return { ok: false, error: mapGitHubError(res.status, errJson.message) };
+    }
+
+    const meta = await res.json();
+    let rawText = "";
+    if (meta.content) {
+      rawText = base64ToUtf8(meta.content);
+    } else if (meta.sha) {
+      const blobRes = await fetch(`https://api.github.com/repos/${cfg.repo}/git/blobs/${meta.sha}`, {
+        headers: githubHeaders(cfg.token),
+        cache: "no-store"
+      });
+      if (!blobRes.ok) {
+        const errJson = await blobRes.json().catch(() => ({}));
+        return { ok: false, error: mapGitHubError(blobRes.status, errJson.message) };
+      }
+      const blobData = await blobRes.json();
+      rawText = base64ToUtf8(blobData.content || "");
+    }
+
+    let parsed = null;
+    try {
+      parsed = JSON.parse(rawText);
+    } catch (parseErr) {
+      return {
+        ok: false,
+        error: {
+          code: "parse",
+          message: "Remote backup file is not valid JSON.",
+          hint: "Inspect the file on GitHub or click 'Backup Now' to overwrite it with your local data.",
+          at: new Date().toISOString()
+        }
+      };
+    }
+
+    if (!isValidLedgerLiteBackup(parsed)) {
+      return {
+        ok: false,
+        error: {
+          code: "format",
+          message: "Remote file does not match LedgerLite backup format.",
+          hint: "Check the Backup File Path setting or click 'Backup Now' to write a valid backup.",
+          at: new Date().toISOString()
+        }
+      };
+    }
+
+    return { ok: true, exists: true, sha: meta.sha, data: parsed };
+  } catch (err) {
+    return { ok: false, error: mapGitHubError(0, err?.message || "", err) };
+  }
+}
+
+async function pushBackupToGitHub({ reason = "auto", showNotify = true, forceOverwrite = false } = {}) {
+  const cfg = loadGitHubSyncConfig();
+  if (!isGitHubConfigured(cfg)) return false;
+
+  if (cfg.remoteConflict && !forceOverwrite) {
+    updateSyncStatusUI();
+    if (reason !== "auto") {
+      openGitHubConflictModal(cfg.remoteConflict.remoteSha);
+    }
+    return false;
+  }
+
+  if (!syncRuntime.isOnline) {
+    saveGitHubSyncConfig({ ...cfg, pendingSync: true });
+    updateSyncStatusUI();
+    if (reason !== "auto") {
+      showToast("You're offline. Backup is queued and will sync when online.", 4000, "warning");
+    }
+    return false;
+  }
+
+  if (syncRuntime.inFlight || syncRuntime.otherTabInFlight) {
+    saveGitHubSyncConfig({ ...cfg, pendingSync: true });
+    return false;
+  }
+
+  syncRuntime.inFlight = true;
+  broadcastTabSync("sync_started");
+  updateSyncStatusUI();
+
+  const hadPriorError = Boolean(cfg.lastError);
+  let success = false;
+
+  try {
+    const pathEncoded = encodeGitHubPath(cfg.filePath);
+    const branch = cfg.branch || "main";
+    const contentsUrl = `https://api.github.com/repos/${cfg.repo}/contents/${pathEncoded}`;
+
+    const getLatestSha = async () => {
+      const metaRes = await fetch(`${contentsUrl}?ref=${encodeURIComponent(branch)}`, {
+        headers: githubHeaders(cfg.token),
+        cache: "no-store"
+      });
+      if (metaRes.status === 404) return null;
+      if (!metaRes.ok) {
+        const errJson = await metaRes.json().catch(() => ({}));
+        throw { status: metaRes.status, message: errJson.message };
+      }
+      const metaJson = await metaRes.json();
+      return metaJson.sha || null;
+    };
+
+    const flagRemoteConflict = (conflictSha) => {
+      const latestCfg = loadGitHubSyncConfig();
+      const conflict = { remoteSha: conflictSha, detectedAt: new Date().toISOString() };
+      saveGitHubSyncConfig({ ...latestCfg, remoteConflict: conflict, lastError: null });
+      syncRuntime.inFlight = false;
+      broadcastTabSync("sync_finished");
+      updateSyncStatusUI();
+      showToast("Newer backup found on GitHub from another device — auto-sync paused.", 5500, "warning");
+      if (reason !== "auto" || syncRuntime.promptedConflictSha !== conflictSha) {
+        openGitHubConflictModal(conflictSha);
+      }
+    };
+
+    let remoteSha = await getLatestSha();
+    if (!forceOverwrite && remoteSha && cfg.lastRemoteSha && remoteSha !== cfg.lastRemoteSha) {
+      flagRemoteConflict(remoteSha);
+      return false;
+    }
+
+    await loadData();
+    const payload = buildBackupPayload();
+    const targetHash = computeBackupHash();
+    const encodedContent = utf8ToBase64(JSON.stringify(payload, null, 2));
+    const commitStamp = new Date().toISOString().slice(0, 16).replace("T", " ");
+
+    const putFile = async (sha) => {
+      const body = {
+        message: `LedgerLite ${reason === "manual" ? "manual " : ""}backup (${commitStamp} UTC)`,
+        content: encodedContent,
+        branch
+      };
+      if (sha) body.sha = sha;
+      return fetch(contentsUrl, {
+        method: "PUT",
+        headers: {
+          ...githubHeaders(cfg.token),
+          "Content-Type": "application/json"
+        },
+        cache: "no-store",
+        body: JSON.stringify(body)
+      });
+    };
+
+    let putRes = await putFile(remoteSha);
+
+    if (putRes.status === 409) {
+      const newestSha = await getLatestSha();
+      if (!forceOverwrite && newestSha && cfg.lastRemoteSha && newestSha !== cfg.lastRemoteSha) {
+        flagRemoteConflict(newestSha);
+        return false;
+      }
+      remoteSha = newestSha;
+      putRes = await putFile(remoteSha);
+    }
+
+    if (!putRes.ok) {
+      const errJson = await putRes.json().catch(() => ({}));
+      throw { status: putRes.status, message: errJson.message };
+    }
+
+    const resData = await putRes.json();
+    const latestCfg = loadGitHubSyncConfig();
+    const changedDuringUpload = computeBackupHash() !== targetHash;
+
+    saveGitHubSyncConfig({
+      ...latestCfg,
+      lastSyncedAt: new Date().toISOString(),
+      lastSyncedHash: targetHash,
+      lastRemoteSha: resData.content?.sha || remoteSha || null,
+      lastCommitSha: resData.commit?.sha || null,
+      lastError: null,
+      remoteConflict: null,
+      pendingSync: changedDuringUpload
+    });
+
+    success = true;
+    if (showNotify && !changedDuringUpload) {
+      const label = reason === "manual" || reason === "connect"
+        ? `Backed up to GitHub (${latestCfg.repo})`
+        : "Auto-backup synced to GitHub";
+      showToast(label, 3000, "success");
+    }
+
+    if (changedDuringUpload && latestCfg.autoSync) {
+      scheduleAutoGitHubBackup(2500);
+    }
+  } catch (err) {
+    const mapped = err && err.status
+      ? mapGitHubError(err.status, err.message)
+      : mapGitHubError(0, err?.message || "", err);
+    const latestCfg = loadGitHubSyncConfig();
+    saveGitHubSyncConfig({
+      ...latestCfg,
+      lastError: mapped,
+      pendingSync: true
+    });
+    if (reason !== "auto" || !hadPriorError) {
+      showToast("GitHub backup failed: " + mapped.message, 5000, "error");
+    }
+  } finally {
+    syncRuntime.inFlight = false;
+    broadcastTabSync("sync_finished");
+    updateSyncStatusUI();
+  }
+
+  return success;
+}
+
+function summarizeLedgerBackup(data) {
+  const inv = (data?.data?.invoices || []).length;
+  const cust = (data?.data?.customers || []).length;
+  const prod = (data?.data?.products || []).length;
+  const pur = (data?.data?.purchases || []).length;
+  const exp = (data?.data?.expenses || []).length;
+  return `${cust} Customers • ${prod} Products • ${inv} Invoices • ${pur} Purchases • ${exp} Expenses`;
+}
+
+function openGitHubRestoreModal({ sha = null, data, introNote = "" }) {
+  if (!data) return;
+  const exportedLabel = data.exportedAt ? new Date(data.exportedAt).toLocaleString() : "Unknown date";
+  const summary = summarizeLedgerBackup(data);
+
+  modalRoot.innerHTML = `
+    <div class="modal-backdrop" id="ghRestoreBackdrop">
+      <div class="modal" style="max-width: 520px;">
+        <header>
+          <h2>Restore Backup from GitHub?</h2>
+          <button class="secondary icon-button" type="button" id="ghRestoreCloseBtn" aria-label="Close">×</button>
+        </header>
+        <div class="form">
+          ${introNote ? `<p style="margin: 0; font-size: 13px; color: var(--muted);">${esc(introNote)}</p>` : ""}
+          <div style="padding: 12px; border-radius: var(--radius); background: #f8faf9; border: 1px solid var(--line); font-size: 13px;">
+            <div><strong>Backup Date:</strong> ${esc(exportedLabel)}</div>
+            <div style="margin-top: 6px; color: var(--muted);">${esc(summary)}</div>
+          </div>
+          <p style="margin: 0; font-size: 12.5px; color: var(--warn);">
+            Restoring will replace all current browser data with this GitHub backup.
+          </p>
+        </div>
+        <footer>
+          <button class="secondary" type="button" id="ghRestoreCancelBtn">Keep Local Data</button>
+          <button class="primary" type="button" id="ghRestoreConfirmBtn">Restore This Backup</button>
+        </footer>
+      </div>
+    </div>
+  `;
+
+  const close = () => { modalRoot.innerHTML = ""; };
+  $("#ghRestoreCloseBtn")?.addEventListener("click", close);
+  $("#ghRestoreCancelBtn")?.addEventListener("click", close);
+  $("#ghRestoreBackdrop")?.addEventListener("click", e => {
+    if (e.target === $("#ghRestoreBackdrop")) close();
+  });
+  $("#ghRestoreConfirmBtn")?.addEventListener("click", async () => {
+    await applyRestoredBackupData(data, { fromGitHub: true, sha });
+    close();
+    showToast("Data restored from GitHub backup!", 3500, "success");
+  });
+}
+
+async function openGitHubConflictModal(remoteSha = null) {
+  const cfg = loadGitHubSyncConfig();
+  if (!isGitHubConfigured(cfg)) return;
+
+  if (remoteSha) syncRuntime.promptedConflictSha = remoteSha;
+  const hasLocalUnsynced = !cfg.lastSyncedHash || computeBackupHash() !== cfg.lastSyncedHash || cfg.pendingSync;
+
+  modalRoot.innerHTML = `
+    <div class="modal-backdrop" id="ghConflictBackdrop">
+      <div class="modal" style="max-width: 540px;">
+        <header>
+          <h2>Newer Backup Found on GitHub</h2>
+          <button class="secondary icon-button" type="button" id="ghConflictCloseBtn" aria-label="Close">×</button>
+        </header>
+        <div class="form">
+          <p style="margin: 0; font-size: 13px; color: var(--muted);">
+            Another device uploaded a newer backup to <strong>${esc(cfg.repo)}</strong>. Auto-backup is paused so your data is never silently overwritten.
+          </p>
+          <div id="ghConflictRemoteSummary" style="padding: 12px; border-radius: var(--radius); background: #f8faf9; border: 1px solid var(--line); font-size: 13px;">
+            Loading remote backup details from GitHub…
+          </div>
+          ${hasLocalUnsynced
+            ? `<p style="margin: 0; font-size: 12.5px; color: var(--warn);">
+                 Note: This device also has local changes since its last sync. Restoring will replace local changes; overwriting will replace the GitHub file (previous versions stay in GitHub commit history).
+               </p>`
+            : `<p style="margin: 0; font-size: 12.5px; color: var(--ok);">
+                 This device has no unsynced local changes — restoring the newer GitHub backup is safe and recommended.
+               </p>`}
+        </div>
+        <footer style="flex-wrap: wrap;">
+          <button class="secondary" type="button" id="ghConflictLaterBtn">Decide Later</button>
+          <button class="secondary" type="button" id="ghConflictOverwriteBtn">Keep Local &amp; Overwrite</button>
+          <button class="primary" type="button" id="ghConflictRestoreBtn" disabled>Restore Newer Backup</button>
+        </footer>
+      </div>
+    </div>
+  `;
+
+  const close = () => { modalRoot.innerHTML = ""; };
+  $("#ghConflictCloseBtn")?.addEventListener("click", close);
+  $("#ghConflictLaterBtn")?.addEventListener("click", close);
+  $("#ghConflictBackdrop")?.addEventListener("click", e => {
+    if (e.target === $("#ghConflictBackdrop")) close();
+  });
+
+  const remote = await fetchRemoteBackupFile(cfg);
+  const summaryEl = $("#ghConflictRemoteSummary");
+  const restoreBtn = $("#ghConflictRestoreBtn");
+
+  if (remote.ok && remote.exists && remote.data) {
+    const exportedLabel = remote.data.exportedAt ? new Date(remote.data.exportedAt).toLocaleString() : "Unknown date";
+    if (summaryEl) {
+      summaryEl.innerHTML = `
+        <div><strong>Remote Backup Date:</strong> ${esc(exportedLabel)}</div>
+        <div style="margin-top: 6px; color: var(--muted);">${esc(summarizeLedgerBackup(remote.data))}</div>
+      `;
+    }
+    if (restoreBtn) {
+      restoreBtn.disabled = false;
+      restoreBtn.addEventListener("click", async () => {
+        await applyRestoredBackupData(remote.data, { fromGitHub: true, sha: remote.sha || remoteSha });
+        close();
+        showToast("Synced with newer GitHub backup!", 3500, "success");
+      });
+    }
+  } else if (summaryEl) {
+    summaryEl.innerHTML = `<span style="color: var(--danger);">Could not load remote backup details: ${esc(remote.error?.message || "File not found.")}</span>`;
+  }
+
+  $("#ghConflictOverwriteBtn")?.addEventListener("click", async () => {
+    close();
+    await pushBackupToGitHub({ reason: "manual", showNotify: true, forceOverwrite: true });
+  });
+}
+
+function bindGitHubSettingsControls() {
+  updateSyncStatusUI();
+
+  const readGitHubFormInputs = () => ({
+    repo: normalizeGitHubRepo($("#ghRepoInput")?.value || ""),
+    branch: ($("#ghBranchInput")?.value || "main").trim() || "main",
+    filePath: normalizeBackupFilePath($("#ghFilePathInput")?.value || ""),
+    token: ($("#ghTokenInput")?.value || "").trim(),
+    autoSync: Boolean($("#ghAutoSyncCheck")?.checked),
+    notifyOnAutoBackup: Boolean($("#ghNotifyAutoCheck")?.checked)
+  });
+
+  $("#ghSyncStatusArea")?.addEventListener("click", async e => {
+    const restoreTrigger = e.target.closest("#ghBannerResolveRestoreBtn");
+    const overwriteTrigger = e.target.closest("#ghBannerForcePushBtn");
+    if (restoreTrigger) {
+      const cfg = loadGitHubSyncConfig();
+      openGitHubConflictModal(cfg.remoteConflict?.remoteSha || null);
+    } else if (overwriteTrigger) {
+      if (confirm("Overwrite the newer backup on GitHub with this device's local data?")) {
+        await pushBackupToGitHub({ reason: "manual", showNotify: true, forceOverwrite: true });
+      }
+    }
+  });
+
+  $("#ghToggleTokenBtn")?.addEventListener("click", () => {
+    const inp = $("#ghTokenInput");
+    const btn = $("#ghToggleTokenBtn");
+    if (!inp || !btn) return;
+    const isHidden = inp.type === "password";
+    inp.type = isHidden ? "text" : "password";
+    btn.textContent = isHidden ? "Hide" : "Show";
+  });
+
+  $("#ghAutoSyncCheck")?.addEventListener("change", () => {
+    const cfg = loadGitHubSyncConfig();
+    if (!isGitHubConfigured(cfg)) return;
+    const autoSync = Boolean($("#ghAutoSyncCheck")?.checked);
+    saveGitHubSyncConfig({ ...cfg, autoSync });
+    updateSyncStatusUI();
+    if (autoSync && syncRuntime.isOnline && (cfg.pendingSync || computeBackupHash() !== cfg.lastSyncedHash)) {
+      scheduleAutoGitHubBackup(1000);
+    }
+    showToast(autoSync ? "Auto-backup enabled" : "Auto-backup paused (manual only)", 2500);
+  });
+
+  $("#ghNotifyAutoCheck")?.addEventListener("change", () => {
+    const cfg = loadGitHubSyncConfig();
+    if (!isGitHubConfigured(cfg)) return;
+    const notifyOnAutoBackup = Boolean($("#ghNotifyAutoCheck")?.checked);
+    saveGitHubSyncConfig({ ...cfg, notifyOnAutoBackup });
+  });
+
+  $("#ghSaveConnectBtn")?.addEventListener("click", async () => {
+    const form = readGitHubFormInputs();
+    if (!form.repo) {
+      showToast("Enter a valid repository like username/ledgerlite-backups", 4000, "error");
+      $("#ghRepoInput")?.focus();
+      return;
+    }
+    if (!form.token) {
+      showToast("Please paste your GitHub Personal Access Token", 4000, "error");
+      $("#ghTokenInput")?.focus();
+      return;
+    }
+
+    const prevCfg = loadGitHubSyncConfig();
+    const nextCfg = {
+      ...prevCfg,
+      enabled: true,
+      ...form,
+      lastError: null
+    };
+    if (prevCfg.repo !== form.repo || prevCfg.branch !== form.branch || prevCfg.filePath !== form.filePath) {
+      nextCfg.lastSyncedHash = null;
+      nextCfg.lastRemoteSha = null;
+      nextCfg.remoteConflict = null;
+    }
+    saveGitHubSyncConfig(nextCfg);
+    if ($("#ghRepoInput")) $("#ghRepoInput").value = form.repo;
+    if ($("#ghFilePathInput")) $("#ghFilePathInput").value = form.filePath;
+
+    const btn = $("#ghSaveConnectBtn");
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "Connecting…";
+    }
+
+    const check = await verifyGitHubConnection(nextCfg);
+    if (!check.ok) {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "Save & Test Connection";
+      }
+      render();
+      return;
+    }
+
+    if (check.remoteExists && !prevCfg.lastSyncedAt && check.remoteData) {
+      saveGitHubSyncConfig({
+        ...loadGitHubSyncConfig(),
+        remoteConflict: { remoteSha: check.remoteSha, detectedAt: new Date().toISOString() }
+      });
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "Save & Test Connection";
+      }
+      showToast("Connected! Existing backup found in your private repo.", 3500, "success");
+      openGitHubRestoreModal({
+        sha: check.remoteSha,
+        data: check.remoteData,
+        introNote: "Connected to your private repo and found an existing backup. Restore it to this device, or keep local data and overwrite GitHub when ready."
+      });
+      render();
+      return;
+    }
+
+    await pushBackupToGitHub({ reason: "connect", showNotify: true, forceOverwrite: true });
+    render();
+  });
+
+  $("#ghBackupNowBtn")?.addEventListener("click", async () => {
+    const cfg = loadGitHubSyncConfig();
+    if (cfg.remoteConflict) {
+      openGitHubConflictModal(cfg.remoteConflict.remoteSha);
+      return;
+    }
+    const form = readGitHubFormInputs();
+    if (!form.repo || !form.token) {
+      showToast("Enter a valid repository and GitHub token first.", 4000, "error");
+      return;
+    }
+    saveGitHubSyncConfig({ ...cfg, enabled: true, ...form });
+    await pushBackupToGitHub({ reason: "manual", showNotify: true });
+    updateSyncStatusUI();
+  });
+
+  $("#ghRestoreBtn")?.addEventListener("click", async () => {
+    const cfg = loadGitHubSyncConfig();
+    if (!isGitHubConfigured(cfg)) {
+      showToast("Connect a GitHub repository first.", 3500, "warning");
+      return;
+    }
+    const btn = $("#ghRestoreBtn");
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "Fetching…";
+    }
+    const res = await fetchRemoteBackupFile(cfg);
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = "Restore from GitHub";
+    }
+    if (!res.ok) {
+      saveGitHubSyncConfig({ ...loadGitHubSyncConfig(), lastError: res.error });
+      updateSyncStatusUI();
+      showToast("GitHub restore failed: " + res.error.message, 5000, "error");
+      return;
+    }
+    if (!res.exists || !res.data) {
+      showToast("No backup file found yet in this repository. Click 'Backup Now' first.", 4000, "warning");
+      return;
+    }
+    openGitHubRestoreModal({ sha: res.sha, data: res.data });
+  });
+
+  $("#ghDisconnectBtn")?.addEventListener("click", () => {
+    if (confirm("Disconnect GitHub auto-backup on this device? Your local data and remote GitHub backups will not be deleted.")) {
+      clearTimeout(syncRuntime.debounceTimer);
+      localStorage.removeItem(GITHUB_SYNC_KEY);
+      updateSyncStatusUI();
+      render();
+      showToast("GitHub backup disconnected on this device.", 3000);
+    }
+  });
+}
+
+function initSyncListeners() {
+  $("#githubSyncPill")?.addEventListener("click", () => {
+    const status = getGitHubSyncStatus();
+    if (status.state === "conflict") {
+      openGitHubConflictModal(status.conflict?.remoteSha || null);
+      return;
+    }
+    setPage("settings");
+    requestAnimationFrame(() => {
+      $("#githubBackupCard")?.scrollIntoView({ behavior: "smooth", block: "start" });
+    });
+  });
+
+  $("#manualSyncBtn")?.addEventListener("click", async () => {
+    const cfg = loadGitHubSyncConfig();
+    if (!isGitHubConfigured(cfg)) {
+      setPage("settings");
+      requestAnimationFrame(() => {
+        $("#githubBackupCard")?.scrollIntoView({ behavior: "smooth", block: "start" });
+      });
+      showToast("Connect a private GitHub repo first to enable sync.", 3200, "warning");
+      return;
+    }
+    if (cfg.remoteConflict) {
+      openGitHubConflictModal(cfg.remoteConflict.remoteSha);
+      return;
+    }
+    const btn = $("#manualSyncBtn");
+    if (btn) {
+      btn.disabled = true;
+      btn.classList.add("is-spinning");
+    }
+    const remoteCheck = await checkRemoteBackupVersion({ openModalOnConflict: true });
+    if (!remoteCheck.hasConflict) {
+      await pushBackupToGitHub({ reason: "manual", showNotify: true });
+    }
+    updateSyncStatusUI();
+  });
+
+  window.addEventListener("online", async () => {
+    syncRuntime.isOnline = true;
+    updateSyncStatusUI();
+    const cfg = loadGitHubSyncConfig();
+    if (isGitHubConfigured(cfg)) {
+      const remoteCheck = await checkRemoteBackupVersion({ openModalOnConflict: true });
+      if (!remoteCheck.hasConflict && cfg.autoSync && (cfg.pendingSync || computeBackupHash() !== cfg.lastSyncedHash)) {
+        pushBackupToGitHub({ reason: "reconnect", showNotify: Boolean(cfg.notifyOnAutoBackup) });
+      }
+    }
+  });
+
+  window.addEventListener("offline", () => {
+    syncRuntime.isOnline = false;
+    updateSyncStatusUI();
+  });
+
+  if (typeof BroadcastChannel !== "undefined") {
+    try {
+      syncRuntime.tabChannel = new BroadcastChannel("ledgerlite_tab_sync");
+      syncRuntime.tabChannel.addEventListener("message", async ev => {
+        const msg = ev && ev.data;
+        if (!msg || !msg.type) return;
+        if (msg.type === "sync_started") {
+          syncRuntime.otherTabInFlight = true;
+          clearTimeout(syncRuntime.debounceTimer);
+          updateSyncStatusUI();
+        } else if (msg.type === "sync_finished") {
+          syncRuntime.otherTabInFlight = false;
+          updateSyncStatusUI();
+        } else if (msg.type === "data_changed" || msg.type === "restored") {
+          clearTimeout(syncRuntime.debounceTimer);
+          syncRuntime.suppressAutoSync = true;
+          try {
+            await loadData();
+          } finally {
+            syncRuntime.suppressAutoSync = false;
+          }
+          updateSyncStatusUI();
+          const active = document.activeElement;
+          const isEditingInput = active && view?.contains(active) && /^(INPUT|TEXTAREA|SELECT)$/.test(active.tagName);
+          if (!isEditingInput) render();
+          else showToast("Updated from another tab", 2200);
+        }
+      });
+    } catch (e) {}
+  }
+
+  window.addEventListener("storage", e => {
+    if (e.key === null) {
+      window.location.reload();
+      return;
+    }
+    if (e.key === GITHUB_SYNC_KEY) {
+      clearTimeout(syncRuntime.debounceTimer);
+      updateSyncStatusUI();
+    }
+  });
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") {
+      if (Date.now() - syncRuntime.lastRemoteCheckAt > 30000) {
+        checkRemoteBackupVersion({ openModalOnConflict: true });
+      }
+    }
+  });
 }
 
 function setupPwa() {
   if ("serviceWorker" in navigator) {
-    navigator.serviceWorker.register("./sw.js");
+    navigator.serviceWorker.register("./sw.js?v=21").then(reg => {
+      reg.update();
+    }).catch(() => {});
   }
   window.addEventListener("beforeinstallprompt", event => {
     event.preventDefault();
@@ -1529,6 +2819,16 @@ openDb().then(async database => {
   setupPwa();
   await loadData();
   render();
+  updateSyncStatusUI();
+
+  const ghCfg = loadGitHubSyncConfig();
+  if (isGitHubConfigured(ghCfg) && syncRuntime.isOnline) {
+    const remoteCheck = await checkRemoteBackupVersion({ openModalOnConflict: true });
+    const latestCfg = loadGitHubSyncConfig();
+    if (!remoteCheck.hasConflict && latestCfg.autoSync && (latestCfg.pendingSync || computeBackupHash() !== latestCfg.lastSyncedHash)) {
+      scheduleAutoGitHubBackup(2500);
+    }
+  }
 }).catch(error => {
   view.innerHTML = empty("Storage is unavailable", error.message || "This browser blocked local database access.");
 });

@@ -1,9 +1,9 @@
-const CACHE_NAME = "ledgerlite-v20";
+const CACHE_NAME = "ledgerlite-v21";
 const APP_SHELL = self.registration.scope;
 const ASSETS = [
   APP_SHELL,
-  new URL("./styles.css", self.registration.scope).href,
-  new URL("./app.js", self.registration.scope).href,
+  new URL("./styles.css?v=21", self.registration.scope).href,
+  new URL("./app.js?v=21", self.registration.scope).href,
   new URL("./manifest.webmanifest", self.registration.scope).href,
   new URL("./icons/icon.svg", self.registration.scope).href,
   new URL("./icons/icon-192.png", self.registration.scope).href,
@@ -93,6 +93,9 @@ async function cacheFirst(request) {
 
 self.addEventListener("fetch", event => {
   if (event.request.method !== "GET") return;
+
+  // Never cache external API calls (e.g., GitHub backup sync requests)
+  if (new URL(event.request.url).origin !== self.location.origin) return;
 
   if (event.request.mode === "navigate") {
     event.respondWith(appShellResponse());

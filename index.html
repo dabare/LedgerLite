@@ -10,7 +10,7 @@
     <link rel="icon" href="icons/favicon.ico" sizes="any">
     <link rel="icon" href="icons/icon.svg" type="image/svg+xml">
     <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
-    <link rel="stylesheet" href="styles.css">
+    <link rel="stylesheet" href="styles.css?v=21">
   </head>
   <body>
     <div class="app">
@@ -23,11 +23,11 @@
           </div>
         </div>
         <nav id="nav" class="nav"></nav>
-        <div class="sync-card">
-          <span class="status-dot"></span>
+        <div class="sync-card" id="sidebarSyncStatus">
+          <span class="status-dot" id="sidebarSyncDot"></span>
           <div>
-            <strong>Local only</strong>
-            <span>Data stays in this browser</span>
+            <strong id="sidebarSyncTitle">Local only</strong>
+            <span id="sidebarSyncSub">Data stays in this browser</span>
           </div>
         </div>
       </aside>
@@ -40,6 +40,13 @@
             <h1 id="pageTitle">Dashboard</h1>
           </div>
           <div class="top-actions">
+            <button id="githubSyncPill" class="sync-pill is-neutral" type="button" aria-label="GitHub backup status" title="GitHub Cloud Backup Status — Click to configure">
+              <span class="sync-pill-dot" aria-hidden="true"></span>
+              <span class="sync-pill-text">Not Linked</span>
+            </button>
+            <button id="manualSyncBtn" class="sync-icon-btn" type="button" aria-label="Sync backup now" title="Manual Sync with GitHub">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="23 4 23 10 17 10"></polyline><polyline points="1 20 1 14 7 14"></polyline><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"></path></svg>
+            </button>
             <button id="installBtn" class="secondary hidden" type="button">Install app</button>
           </div>
         </header>
@@ -52,6 +59,6 @@
     <div id="modalRoot"></div>
     <div id="toast" class="toast" role="status"></div>
 
-    <script src="app.js" defer></script>
+    <script src="app.js?v=21" defer></script>
   </body>
 </html>
